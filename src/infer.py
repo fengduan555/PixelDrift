@@ -1,0 +1,158 @@
+"""
+D:\PixelDrift\src\infer.py
+加载本地 Qwen3-0.6B + 训练好的 EMA 权重，支持交互式输入中/英文 Prompt 单步出图。
+
+用法：
+  交互模式（推荐，加载一次连续测多句）：
+    python src\infer.py
+  单次命令行模式：
+    python src\infer.py --prompt "1girl, solo, blue hair, night street" --num 4 --seed 42
+"""
+
+import argparse
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from transformers import AutoModel, AutoTokenizer
+
+from dit import PixelDriftingDiT
+
+QWEN_DIR = Path("D:/PixelDrift/models/Qwen3-0.6B")
+CACHE_PATH = Path("D:/PixelDrift/data/cache/dataset_128.pt")
+CKPT_PATH = Path("D:/PixelDrift/outputs/ckpt_latest.pt")
+OUT_DIR = Path("D:/PixelDrift/outputs/infer")
+
+MAX_TEXT_LEN = 64
+
+
+def load_centering_stats(cache_path: Path, device: str):
+    """复现 train.py 中的去均值偏移，保证推理特征和训练严格对齐"""
+    data = torch.load(cache_path, map_location="cpu", weights_only=False)
+    tok_mean = data["text_tokens"].float().mean(dim=(0, 1), keepdim=True).to(device)  # [1, 1, D]
+    pld_mean = data["text_pooled"].float().mean(dim=0, keepdim=True).to(device)      # [1, D]
+    return tok_mean, pld_mean
+
+
+@torch.no_grad()
+def encode_prompt(prompt: str, tokenizer, qwen, tok_mean, pld_mean, device: str):
+    enc = tokenizer(
+        [prompt],
+        padding="max_length",
+        truncation=True,
+        max_length=MAX_TEXT_LEN,
+        return_tensors="pt",
+    ).to(device)
+    out = qwen(
+        input_ids=enc["input_ids"],
+        attention_mask=enc["attention_mask"],
+        output_hidden_states=True,
+    )
+    hidden = out.hidden_states[-2].float()
+    mask = enc["attention_mask"].bool()
+
+    mask_f = mask.unsqueeze(-1).float()
+    pooled = (hidden * mask_f).sum(dim=1) / mask_f.sum(dim=1).clamp(min=1.0)
+    pooled = F.normalize(pooled, dim=-1)
+
+    t_tok = (hidden - tok_mean).to(dtype=torch.bfloat16)
+    t_pld = F.normalize(pooled - pld_mean, dim=-1).to(dtype=torch.bfloat16)
+    return t_tok, mask, t_pld
+
+
+def save_nearest_grid(imgs_tensor: torch.Tensor, save_path: Path, scale: int = 4):
+    """把 [B, 3, 128, 128] 拼成 2x2 / 1xN 清晰 NEAREST 网格"""
+    B, _, H, W = imgs_tensor.shape
+    arr = ((imgs_tensor.float().clamp(-1, 1) + 1.0) * 127.5).byte().permute(0, 2, 3, 1).cpu().numpy()
+    pils = [Image.fromarray(arr[i]).resize((W * scale, H * scale), Image.Resampling.NEAREST) for i in range(B)]
+
+    cols = 2 if B >= 2 else 1
+    rows = (B + cols - 1) // cols
+    cw, ch = W * scale, H * scale
+    grid = Image.new("RGB", (cols * cw, rows * ch), (18, 18, 18))
+    for i, im in enumerate(pils):
+        r, c = divmod(i, cols)
+        grid.paste(im, (c * cw, r * ch))
+    grid.save(save_path)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--prompt", type=str, default="", help="留空则进入交互式连续输入模式")
+    parser.add_argument("--num", type=int, default=4, help="每次生成的张数")
+    parser.add_argument("--seed", type=int, default=-1, help="-1 为随机种子")
+    args = parser.parse_args()
+
+    device = "cuda"
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    print("[1/3] 加载训练均值偏移...")
+    tok_mean, pld_mean = load_centering_stats(CACHE_PATH, device)
+
+    print(f"[2/3] 加载本地 Qwen3-0.6B ({QWEN_DIR})...")
+    tokenizer = AutoTokenizer.from_pretrained(str(QWEN_DIR))
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    qwen = AutoModel.from_pretrained(str(QWEN_DIR)).to(device, dtype=torch.bfloat16).eval()
+
+    print(f"[3/3] 加载 PixelDriftingDiT EMA 权重 ({CKPT_PATH})...")
+    ckpt = torch.load(CKPT_PATH, map_location="cpu", weights_only=False)
+    meta = ckpt["meta"]
+    model = PixelDriftingDiT(
+        img_size=meta["img_size"],
+        patch_size=4,
+        text_dim=meta["text_dim"],
+        dim=384,
+        depth=8,
+        num_heads=6,
+    ).to(device).eval()
+    model.load_state_dict(ckpt["ema"])
+    print(f"就绪！（已加载 step={ckpt['step']} 的 EMA 权重）\n")
+
+    @torch.no_grad()
+    def run_once(prompt: str, num: int, seed: int):
+        t_tok, t_msk, t_pld = encode_prompt(prompt, tokenizer, qwen, tok_mean, pld_mean, device)
+        t_tok = t_tok.expand(num, -1, -1)
+        t_msk = t_msk.expand(num, -1)
+        t_pld = t_pld.expand(num, -1)
+
+        gen = torch.Generator(device=device)
+        if seed >= 0:
+            gen.manual_seed(seed)
+        else:
+            seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+            gen.manual_seed(seed)
+
+        z = torch.randn(num, 3, meta["img_size"], meta["img_size"], device=device, generator=gen)
+
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_img = model(z, t_tok, t_msk, t_pld)  # 严格 1 步直出
+        torch.cuda.synchronize()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+
+        stamp = time.strftime("%H%M%S")
+        save_path = OUT_DIR / f"{stamp}_s{seed}.png"
+        save_nearest_grid(out_img, save_path, scale=4)
+        print(f"单步生成 {num} 张完成！纯 DiT 耗时: {dt_ms:.1f} ms | 已保存 -> {save_path}")
+
+    if args.prompt:
+        run_once(args.prompt, args.num, args.seed)
+        return
+
+    print("进入交互模式：输入任意中文或英文 Prompt 回车即可出图（输入 q 退出）")
+    while True:
+        try:
+            prompt = input("\nPrompt> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not prompt or prompt.lower() in {"q", "quit", "exit"}:
+            break
+        run_once(prompt, args.num, args.seed)
+
+
+if __name__ == "__main__":
+    main()

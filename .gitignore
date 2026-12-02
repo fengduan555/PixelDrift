@@ -1,0 +1,26 @@
+# 数据与特征缓存
+/data/
+
+# 模型权重
+/models/
+
+# 训练输出与生成图
+/outputs/
+/logs/
+
+# 权重文件（兜底，防止误传大 checkpoint）
+*.pt
+*.safetensors
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
