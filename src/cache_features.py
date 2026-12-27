@@ -6,6 +6,7 @@ D:\PixelDrift\src\cache_features.py
   3) 冻结 DINOv2-Small 真实图视觉特征 (fp16)
 """
 
+import argparse
 from pathlib import Path
 import numpy as np
 import timm
@@ -15,9 +16,10 @@ from PIL import Image
 from tqdm import tqdm
 from transformers import AutoModel, AutoTokenizer
 
-RAW_DIR = Path("D:/PixelDrift/data/raw")
-QWEN_DIR = Path("D:/PixelDrift/models/Qwen3-0.6B")
-CACHE_PATH = Path("D:/PixelDrift/data/cache/dataset_128.pt")
+ROOT_DIR = Path(__file__).resolve().parent.parent
+RAW_DIR = ROOT_DIR / "data/raw"
+QWEN_DIR = ROOT_DIR / "models/Qwen3-0.6B"
+CACHE_PATH = ROOT_DIR / "data/cache/dataset_128.pt"
 
 IMG_SIZE = 128
 MAX_TEXT_LEN = 64
@@ -44,13 +46,13 @@ def clean_caption(text: str) -> str:
 
 
 @torch.no_grad()
-def encode_texts_qwen(captions: list[str], device: str = "cuda"):
-    print(f"[1/2] Loading Qwen3 from {QWEN_DIR} ...")
-    tokenizer = AutoTokenizer.from_pretrained(str(QWEN_DIR))
+def encode_texts_qwen(captions: list[str], device: str = "cuda", qwen_dir: Path = QWEN_DIR):
+    print(f"[1/2] Loading Qwen3 from {qwen_dir} ...")
+    tokenizer = AutoTokenizer.from_pretrained(str(qwen_dir))
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModel.from_pretrained(str(QWEN_DIR)).to(device, dtype=torch.bfloat16).eval()
+    model = AutoModel.from_pretrained(str(qwen_dir)).to(device, dtype=torch.bfloat16).eval()
 
     def _encode_batch(texts: list[str]):
         enc = tokenizer(
@@ -125,8 +127,15 @@ def encode_images_dinov2(images_u8: torch.Tensor, device: str = "cuda"):
 
 
 def main():
-    pngs = sorted(RAW_DIR.glob("*.png"))
-    assert pngs, f"No PNG files found in {RAW_DIR}"
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
+    parser.add_argument("--qwen-dir", type=Path, default=QWEN_DIR)
+    parser.add_argument("--cache-path", type=Path, default=CACHE_PATH)
+    args = parser.parse_args()
+    raw_dir, qwen_dir, cache_path = args.raw_dir, args.qwen_dir, args.cache_path
+
+    pngs = sorted(raw_dir.glob("*.png"))
+    assert pngs, f"No PNG files found in {raw_dir}"
 
     imgs_list, captions = [], []
     for p in tqdm(pngs, desc="Loading 128px images"):
@@ -141,10 +150,10 @@ def main():
     images_u8 = torch.stack(imgs_list, dim=0)
     print(f"Loaded {len(images_u8)} valid (image, caption) pairs.")
 
-    text_tokens, text_mask, text_pooled, u_tok, u_msk, u_pld = encode_texts_qwen(captions)
+    text_tokens, text_mask, text_pooled, u_tok, u_msk, u_pld = encode_texts_qwen(captions, qwen_dir=qwen_dir)
     real_vis_feats = encode_images_dinov2(images_u8)
 
-    CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "images": images_u8,               # [N, 3, 128, 128] uint8
         "text_tokens": text_tokens,        # [N, 64, 1024] fp16
@@ -163,9 +172,9 @@ def main():
             "vis_img_size": VIS_IMG_SIZE,
         },
     }
-    torch.save(payload, CACHE_PATH)
-    size_mb = CACHE_PATH.stat().st_size / (1024 * 1024)
-    print(f"Done! Saved cache -> {CACHE_PATH} ({size_mb:.1f} MB)")
+    torch.save(payload, cache_path)
+    size_mb = cache_path.stat().st_size / (1024 * 1024)
+    print(f"Done! Saved cache -> {cache_path} ({size_mb:.1f} MB)")
     print("Meta:", payload["meta"])
 
 
